@@ -15,10 +15,30 @@ if [[ -f "${KEYSTORE_FILE}" ]]; then
     exit 1
 fi
 
-read -rsp "Enter Keystore password (min 6 chars): " STORE_PASS
-echo
-read -rsp "Enter Key password (min 6 chars): " KEY_PASS
-echo
+while true; do
+    read -rsp "Enter Keystore password (min 6 chars): " STORE_PASS
+    echo
+    if (( ${#STORE_PASS} < 6 )); then
+        echo "Error: Keystore password must be at least 6 characters. Please try again." >&2
+        continue
+    fi
+    break
+done
+
+while true; do
+    read -rsp "Enter Key password (min 6 chars, leave empty to reuse Keystore password): " KEY_PASS
+    echo
+    if [[ -z "${KEY_PASS}" ]]; then
+        KEY_PASS="${STORE_PASS}"
+        echo "-> Reusing Keystore password for Key password."
+        break
+    fi
+    if (( ${#KEY_PASS} < 6 )); then
+        echo "Error: Key password must be at least 6 characters. Please try again." >&2
+        continue
+    fi
+    break
+done
 
 if command -v keytool >/dev/null 2>&1; then
     keytool -genkeypair -v \
