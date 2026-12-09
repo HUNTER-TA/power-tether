@@ -40,7 +40,7 @@ data class AppSettings(
 
     companion object {
         const val MIN_DEBOUNCE_SECONDS = 0
-        const val MAX_DEBOUNCE_SECONDS = 60
+        const val MAX_DEBOUNCE_SECONDS = 120
 
         const val MIN_SUPER_SAVER_DELAY_SECONDS = 10
         const val MAX_SUPER_SAVER_DELAY_SECONDS = 7200
@@ -48,7 +48,7 @@ data class AppSettings(
         const val MIN_SHUTDOWN_DELAY_SECONDS = 30
         const val MAX_SHUTDOWN_DELAY_SECONDS = 86400
 
-        const val MIN_LOW_BATTERY_PERCENT = 5
-        const val MAX_LOW_BATTERY_PERCENT = 40
+        const val MIN_LOW_BATTERY_PERCENT = 1
+        const val MAX_LOW_BATTERY_PERCENT = 100
     }
 }

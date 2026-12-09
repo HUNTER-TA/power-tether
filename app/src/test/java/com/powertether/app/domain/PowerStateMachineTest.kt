@@ -298,4 +298,25 @@ class PowerStateMachineTest {
         assertEquals(PowerPhase.WAITING_SUPER_SAVER, result.nextState.phase)
         assertEquals(310_000L, result.nextState.scheduledDeadlineElapsedMs)
     }
+
+    @Test
+    fun `low battery threshold at 100 percent shuts down immediately when unplugged`() {
+        val immediateOnUnplug = defaultSettings.copy(
+            lowBatteryShutdownEnabled = true,
+            lowBatteryThresholdPercent = 100,
+            shutdownDelaySeconds = 86400
+        )
+        assertEquals(100, immediateOnUnplug.sanitized().lowBatteryThresholdPercent)
+        assertEquals(86400, immediateOnUnplug.sanitized().shutdownDelaySeconds)
+
+        val charging = PowerState(phase = PowerPhase.CHARGING, battery = chargingBattery(100))
+        val result = machine.reduce(
+            charging,
+            PowerEvent.BatteryUpdated(unpluggedBattery(100), 10_000L, 100_000L),
+            immediateOnUnplug
+        )
+
+        assertEquals(PowerPhase.SHUTTING_DOWN, result.nextState.phase)
+        assertTrue(result.effects.any { it is PowerEffect.ExecuteShutdown })
+    }
 }
