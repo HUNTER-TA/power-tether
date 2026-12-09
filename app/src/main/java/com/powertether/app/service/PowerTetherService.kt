@@ -1,0 +1,392 @@
+package com.powertether.app.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.powertether.app.PowerTetherApp
+import com.powertether.app.R
+import com.powertether.app.data.DeviceProtectedStore
+import com.powertether.app.domain.PowerEffect
+import com.powertether.app.domain.PowerEvent
+import com.powertether.app.domain.PowerPhase
+import com.powertether.app.domain.PowerState
+import com.powertether.app.domain.PowerStateMachine
+import com.powertether.app.root.RootPowerController
+import com.powertether.app.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class PowerTetherService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val stateMutex = Mutex()
+    private val stateMachine = PowerStateMachine()
+
+    private lateinit var store: DeviceProtectedStore
+    private lateinit var rootController: RootPowerController
+    private lateinit var alarmScheduler: AlarmScheduler
+    private lateinit var notificationManager: NotificationManager
+    private lateinit var powerManager: PowerManager
+
+    private var initialized = false
+    private var currentState: PowerState = PowerState()
+
+    private val powerBroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val battery = when (intent.action) {
+                Intent.ACTION_BATTERY_CHANGED -> BatteryInfoParser.parse(intent)
+                Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED -> {
+                    BatteryInfoParser.readCurrent(context)
+                }
+                else -> return
+            }
+            dispatchEvent(
+                PowerEvent.BatteryUpdated(
+                    battery = battery,
+                    nowElapsedMs = SystemClock.elapsedRealtime(),
+                    nowWallMs = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val app = application as PowerTetherApp
+        store = app.store
+        rootController = app.rootController
+        alarmScheduler = AlarmScheduler(this)
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+
+        ensureNotificationChannel()
+        startForegroundCompat(buildNotification(currentState))
+        PowerRuntimeBus.setServiceRunning(true)
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            powerBroadcastReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action ?: ACTION_START
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+
+        when (action) {
+            ACTION_START -> {
+                if (!initialized) {
+                    initialized = true
+                    val battery = BatteryInfoParser.readCurrent(this)
+                    val hasSnapshot = store.loadDeviceSnapshot() != null
+                    dispatchEvent(
+                        PowerEvent.ServiceStarted(
+                            battery = battery,
+                            hadPersistedSnapshot = hasSnapshot,
+                            nowElapsedMs = nowElapsed,
+                            nowWallMs = nowWall
+                        )
+                    )
+                } else {
+                    val battery = BatteryInfoParser.readCurrent(this)
+                    dispatchEvent(PowerEvent.BatteryUpdated(battery, nowElapsed, nowWall))
+                }
+            }
+
+            ACTION_TIMER_EXPIRED -> {
+                val phaseName = intent?.getStringExtra(EXTRA_EXPECTED_PHASE)
+                val expectedPhase = phaseName?.let { runCatching { PowerPhase.valueOf(it) }.getOrNull() }
+                if (expectedPhase != null) {
+                    if (!initialized) {
+                        initialized = true
+                    }
+                    dispatchEvent(PowerEvent.TimerExpired(expectedPhase, nowElapsed, nowWall))
+                }
+            }
+
+            ACTION_PAUSE -> {
+                dispatchEvent(PowerEvent.PauseRequested(nowElapsed, nowWall))
+            }
+
+            ACTION_RESUME -> {
+                dispatchEvent(PowerEvent.ResumeRequested(nowElapsed, nowWall))
+            }
+
+            ACTION_SETTINGS_CHANGED -> {
+                dispatchEvent(PowerEvent.SettingsUpdated(nowElapsed, nowWall))
+            }
+
+            ACTION_TEST_ENTER_SUPER_SAVER -> {
+                runManualSuperSaverTest(enter = true)
+            }
+
+            ACTION_TEST_EXIT_SUPER_SAVER -> {
+                runManualSuperSaverTest(enter = false)
+            }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(powerBroadcastReceiver) }
+        alarmScheduler.cancel()
+        PowerRuntimeBus.setServiceRunning(false)
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun dispatchEvent(event: PowerEvent) {
+        scope.launch {
+            withPartialWakeLock("PowerTether:Transition") {
+                stateMutex.withLock {
+                    val settings = store.getSettings()
+                    val result = stateMachine.reduce(currentState, event, settings)
+                    currentState = result.nextState
+                    PowerRuntimeBus.updateState(currentState)
+                    updateNotification(currentState)
+                    executeEffects(result.effects)
+                }
+            }
+        }
+    }
+
+    private suspend fun executeEffects(effects: List<PowerEffect>) {
+        val settings = store.getSettings()
+        for (effect in effects) {
+            when (effect) {
+                is PowerEffect.ScheduleAlarm -> {
+                    alarmScheduler.schedule(effect.triggerAtElapsedMs, effect.expectedPhase)
+                }
+
+                is PowerEffect.CancelAlarm -> {
+                    alarmScheduler.cancel()
+                }
+
+                is PowerEffect.EnterSuperSaver -> {
+                    val snapshot = rootController.captureDeviceSnapshot(System.currentTimeMillis())
+                    store.saveDeviceSnapshot(snapshot)
+                    val notes = rootController.enterSuperSaver(settings)
+                    store.appendLog("INFO", "超省電力適用: ${notes.joinToString(", ")}")
+                }
+
+                is PowerEffect.ExitSuperSaver -> {
+                    val snapshot = store.loadDeviceSnapshot()
+                    val notes = rootController.exitSuperSaver(
+                        settings = settings,
+                        snapshot = snapshot,
+                        wakeScreen = effect.wakeScreen
+                    )
+                    store.clearDeviceSnapshot()
+                    store.appendLog("INFO", "通常状態へ復元: ${notes.joinToString(", ")}")
+                }
+
+                is PowerEffect.ExecuteShutdown -> {
+                    val snapshot = store.loadDeviceSnapshot()
+                    store.appendLog("WARN", "シャットダウン開始 (${effect.reason})")
+                    val notes = rootController.executeShutdown(settings, snapshot)
+                    store.clearDeviceSnapshot()
+                    store.appendLog("WARN", "シャットダウン実行結果: ${notes.joinToString(", ")}")
+                }
+
+                is PowerEffect.LogMessage -> {
+                    store.appendLog(effect.level, effect.message)
+                }
+            }
+        }
+    }
+
+    private fun runManualSuperSaverTest(enter: Boolean) {
+        scope.launch {
+            withPartialWakeLock("PowerTether:ManualTest") {
+                stateMutex.withLock {
+                    val settings = store.getSettings()
+                    if (enter) {
+                        val snapshot = rootController.captureDeviceSnapshot(System.currentTimeMillis())
+                        store.saveDeviceSnapshot(snapshot)
+                        val notes = rootController.enterSuperSaver(settings)
+                        store.appendLog("INFO", "[テスト] 超省電力適用: ${notes.joinToString(", ")}")
+                    } else {
+                        val snapshot = store.loadDeviceSnapshot()
+                        val notes = rootController.exitSuperSaver(
+                            settings = settings,
+                            snapshot = snapshot,
+                            wakeScreen = true
+                        )
+                        store.clearDeviceSnapshot()
+                        store.appendLog("INFO", "[テスト] 状態復元: ${notes.joinToString(", ")}")
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend inline fun withPartialWakeLock(tag: String, block: suspend () -> Unit) {
+        val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+            setReferenceCounted(false)
+        }
+        try {
+            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            block()
+        } finally {
+            if (wakeLock.isHeld) {
+                runCatching { wakeLock.release() }
+            }
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(state: PowerState) {
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    private fun buildNotification(state: PowerState): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1001,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        val deadlineText = state.scheduledDeadlineWallMs?.let { timeFormat.format(Date(it)) }
+
+        val title = when (state.phase) {
+            PowerPhase.CHARGING -> "PowerTether: 給電中（通常稼働）"
+            PowerPhase.DEBOUNCING -> "PowerTether: 給電断・チャタリング確認中"
+            PowerPhase.WAITING_SUPER_SAVER -> "PowerTether: 超省電力モード待機中"
+            PowerPhase.SUPER_SAVER -> "PowerTether: 超省電力モード稼働中"
+            PowerPhase.SHUTTING_DOWN -> "PowerTether: シャットダウン実行中"
+            PowerPhase.PAUSED -> "PowerTether: 一時停止中（タイマー無効）"
+        }
+
+        val batteryText = if (state.battery.batteryPercent >= 0) {
+            "電池 ${state.battery.batteryPercent}%"
+        } else {
+            "電池 --%"
+        }
+
+        val contentText = when (state.phase) {
+            PowerPhase.CHARGING -> "$batteryText / 外部給電を監視中"
+            PowerPhase.DEBOUNCING -> "$batteryText / 瞬断確認 (${deadlineText ?: "--"} まで)"
+            PowerPhase.WAITING_SUPER_SAVER -> "$batteryText / ${deadlineText ?: "--"} に超省電力へ移行"
+            PowerPhase.SUPER_SAVER -> "$batteryText / ${deadlineText ?: "--"} にシャットダウン予定"
+            PowerPhase.SHUTTING_DOWN -> "状態を復元して電源を切っています..."
+            PowerPhase.PAUSED -> "$batteryText / 緊急一時停止中（シャットダウン無効）"
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_power_tether)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+
+        if (state.phase == PowerPhase.PAUSED) {
+            val resumePending = serviceActionPendingIntent(ACTION_RESUME, 2001)
+            builder.addAction(0, "監視再開", resumePending)
+        } else if (state.phase != PowerPhase.SHUTTING_DOWN) {
+            val pausePending = serviceActionPendingIntent(ACTION_PAUSE, 2002)
+            builder.addAction(0, "緊急一時停止", pausePending)
+        }
+
+        return builder.build()
+    }
+
+    private fun serviceActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, PowerTetherService::class.java).apply {
+            this.action = action
+        }
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "powertether_monitor"
+        private const val NOTIFICATION_ID = 7001
+        private const val WAKE_LOCK_TIMEOUT_MS = 20_000L
+
+        const val ACTION_START = "com.powertether.app.action.START"
+        const val ACTION_TIMER_EXPIRED = "com.powertether.app.action.TIMER_EXPIRED"
+        const val ACTION_PAUSE = "com.powertether.app.action.PAUSE"
+        const val ACTION_RESUME = "com.powertether.app.action.RESUME"
+        const val ACTION_SETTINGS_CHANGED = "com.powertether.app.action.SETTINGS_CHANGED"
+        const val ACTION_TEST_ENTER_SUPER_SAVER = "com.powertether.app.action.TEST_ENTER_SUPER_SAVER"
+        const val ACTION_TEST_EXIT_SUPER_SAVER = "com.powertether.app.action.TEST_EXIT_SUPER_SAVER"
+        const val EXTRA_EXPECTED_PHASE = "expected_phase"
+
+        fun start(context: Context) {
+            sendAction(context, ACTION_START)
+        }
+
+        fun sendAction(context: Context, action: String) {
+            val intent = Intent(context, PowerTetherService::class.java).apply {
+                this.action = action
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+}

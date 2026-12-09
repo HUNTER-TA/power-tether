@@ -1,0 +1,12 @@
+# Pixel 7a (lynx) Auto-Boot on Charge — init_boot overlay.d hook
+# Triggers a safe battery-checked reboot into normal Android OS when entering offline charger mode.
+
+on charger
+    exec_start powertether_autoboot
+
+service powertether_autoboot /system/bin/sh /overlay.d/sbin/autoboot_guard.sh
+    class charger
+    user root
+    group root
+    oneshot
+    disabled
