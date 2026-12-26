@@ -78,9 +78,13 @@ fastboot reboot
 
 ## ローカルビルド（Docker）
 
-JDK や Android SDK をホストにインストールせず、Docker でテスト・Lint・APK ビルドまで完結できます。
+JDK や Android SDK をホストにインストールせず、共通ビルダーイメージ（`ghcr.io/hunter-ta/android-builder:sdk35`）でテスト・Lint・APK ビルドまで完結できます。
 
 ```bash
+# 統一 CLI（導入済み環境）
+android-dev build debug
+
+# またはスタンドアロンラッパー
 ./scripts/build-apk.sh debug
 ```
 
@@ -88,27 +92,26 @@ JDK や Android SDK をホストにインストールせず、Docker でテス�
 
 ---
 
+## アプリ内アップデートと権限について
+
+「診断・ログ」タブの **アプリ更新** カードから GitHub Releases の最新バージョンを確認・ダウンロード・インストールできます。
+
+- **通信の透明性（`INTERNET` 権限）**: ユーザーがロック解除後に「アップデートを確認」や「ダウンロード＆更新」をタップしたときのみ GitHub Releases API へ HTTPS 通信を行います（バックグラウンド常時ポーリングは一切行いません）。
+- **整合性検証（`REQUEST_INSTALL_PACKAGES` 権限）**: ダウンロードした APK は同リリースの `SHA256SUMS.txt` と SHA-256 照合した上で OS 標準インストーラへ渡します。
+
+---
+
 ## GitHub Actions による CI / Release 自動化
 
-- **CI (`.github/workflows/ci.yml`)**: `main` への push / PR ごとにユニットテスト・Lint・Debug APK ビルドを自動実行します。
+- **CI (`.github/workflows/ci.yml`)**: `HUNTER-TA/android-devkit` の共通 Reusable Workflow 経由でユニットテスト・Lint・Debug APK ビルドを自動実行します。
 - **Release (`.github/workflows/release.yml`)**: `v1.0.0` などのタグを push（または Actions タブから手動実行）すると、テスト・Lint 通過後に APK と `SHA256SUMS.txt` を添付した GitHub Release を自動公開します。
 
 ### 署名付き Release APK を有効にする手順（推奨）
 
 同一署名鍵でビルドすることで、次回以降のバージョンをアンインストールせずに上書きアップデートできます。
 
-1. Keystore を生成して Base64 文字列を取得します：
-   ```bash
-   ./scripts/generate-keystore.sh
-   ```
-2. GitHub リポジトリの **Settings → Secrets and variables → Actions** に以下 4 つを登録します：
-   - `ANDROID_KEYSTORE_BASE64`
-   - `ANDROID_KEYSTORE_PASSWORD`
-   - `ANDROID_KEY_ALIAS`
-   - `ANDROID_KEY_PASSWORD`
-3. タグを作成して push します：
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-   *(※ Secrets 未登録の場合でも、デバッグ署名 APK へ自動フォールバックして Release 作成が動作します)*
+```bash
+android-dev keystore create power-tether
+android-dev keystore sync power-tether
+android-dev release v1.0.0
+```

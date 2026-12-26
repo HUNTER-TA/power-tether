@@ -22,11 +22,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.powertether.app.BuildConfig
 import com.powertether.app.domain.EventLogEntry
 import com.powertether.app.root.DiagnosticStatus
 import com.powertether.app.ui.theme.AccentAmber
 import com.powertether.app.ui.theme.AccentEmerald
 import com.powertether.app.ui.theme.AccentRose
+import io.github.hunterta.updater.UpdateConfig
+import io.github.hunterta.updater.ui.UpdateSectionCard
+import io.github.hunterta.updater.ui.rememberAppUpdateController
 
 @Composable
 fun LogAndSetupScreen(
@@ -36,6 +40,17 @@ fun LogAndSetupScreen(
     onGrantExemptions: () -> Unit,
     onClearLogs: () -> Unit
 ) {
+    val updateController = rememberAppUpdateController(
+        config = UpdateConfig(
+            owner = "HUNTER-TA",
+            repo = "power-tether",
+            currentVersionName = BuildConfig.VERSION_NAME,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            apkAssetPrefix = "power-tether",
+            isPrivateRepo = false
+        )
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -105,6 +120,9 @@ fun LogAndSetupScreen(
                 }
             }
         }
+
+        // In-App Updater Card (on-demand GitHub Releases + SHA-256 verification)
+        UpdateSectionCard(controller = updateController)
 
         // Auto-boot on USB Power Guide Card
         Card(
