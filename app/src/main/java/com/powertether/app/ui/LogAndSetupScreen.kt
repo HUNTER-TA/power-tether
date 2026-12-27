@@ -28,9 +28,9 @@ import com.powertether.app.root.DiagnosticStatus
 import com.powertether.app.ui.theme.AccentAmber
 import com.powertether.app.ui.theme.AccentEmerald
 import com.powertether.app.ui.theme.AccentRose
-import io.github.hunterta.updater.UpdateConfig
-import io.github.hunterta.updater.ui.UpdateSectionCard
-import io.github.hunterta.updater.ui.rememberAppUpdateController
+import dev.androiddevkit.updater.UpdateConfig
+import dev.androiddevkit.updater.ui.UpdateSectionCard
+import dev.androiddevkit.updater.ui.rememberAppUpdateController
 
 @Composable
 fun LogAndSetupScreen(
