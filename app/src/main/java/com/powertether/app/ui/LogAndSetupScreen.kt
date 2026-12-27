@@ -99,6 +99,16 @@ fun LogAndSetupScreen(
                         value = if (diagnostics.dozeWhitelisted) "登録済み" else "未登録（要登録）",
                         ok = diagnostics.dozeWhitelisted
                     )
+                    StatusLine(
+                        label = "メディア監視リスナー",
+                        value = if (diagnostics.notificationListenerEnabled) "許可済み" else "未許可（音楽再開に必要）",
+                        ok = diagnostics.notificationListenerEnabled
+                    )
+                    StatusLine(
+                        label = "音楽アプリ Doze 除外",
+                        value = if (diagnostics.mediaAppDozeWhitelisted) "登録済み" else "未登録",
+                        ok = diagnostics.mediaAppDozeWhitelisted
+                    )
                 }
 
                 Row(

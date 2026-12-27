@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.powertether.app.BuildConfig
 import com.powertether.app.PowerTetherApp
 import com.powertether.app.root.DiagnosticStatus
+import com.powertether.app.service.MediaMonitorListenerService
 import com.powertether.app.service.PowerRuntimeBus
 import com.powertether.app.service.PowerTetherService
 import com.powertether.app.ui.theme.BgDark
@@ -101,14 +102,22 @@ private fun PowerTetherRootScreen(
     val serviceRunning by PowerRuntimeBus.serviceRunning.collectAsStateWithLifecycle()
     val settings by app.store.settingsFlow.collectAsStateWithLifecycle()
     val logs by app.store.logsFlow.collectAsStateWithLifecycle()
+    val mediaSnapshot by app.store.mediaSnapshotFlow.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var diagnostics by remember { mutableStateOf<DiagnosticStatus?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val listenerComponent = remember(app) {
+        MediaMonitorListenerService.flattenComponentName(app)
+    }
 
-    LaunchedEffect(Unit) {
-        diagnostics = app.rootController.checkDiagnostics(app.packageName)
+    LaunchedEffect(settings.mediaResumePackage) {
+        diagnostics = app.rootController.checkDiagnostics(
+            packageName = app.packageName,
+            mediaPackageName = settings.mediaResumePackage,
+            notificationListenerComponent = listenerComponent
+        )
     }
 
     Scaffold(
@@ -170,9 +179,22 @@ private fun PowerTetherRootScreen(
 
                 NavTab.SUPER_SAVER -> SuperSaverSettingsScreen(
                     settings = settings,
+                    mediaSnapshot = mediaSnapshot,
                     onUpdateSettings = { updated ->
                         app.store.saveSettings(updated)
                         onServiceAction(PowerTetherService.ACTION_SETTINGS_CHANGED)
+                    },
+                    onTestMediaResume = {
+                        onServiceAction(PowerTetherService.ACTION_TEST_MEDIA_RESUME)
+                        scope.launch {
+                            snackbarHostState.showSnackbar("音楽の自動再生テストを開始しました（ログで結果を確認できます）")
+                        }
+                    },
+                    onClearMediaSnapshot = {
+                        app.store.clearMediaResumeSnapshot()
+                        scope.launch {
+                            snackbarHostState.showSnackbar("記憶していた再生情報をクリアしました")
+                        }
                     }
                 )
 
@@ -181,15 +203,27 @@ private fun PowerTetherRootScreen(
                     logs = logs,
                     onRefreshDiagnostics = {
                         scope.launch {
-                            diagnostics = app.rootController.checkDiagnostics(app.packageName)
+                            diagnostics = app.rootController.checkDiagnostics(
+                                packageName = app.packageName,
+                                mediaPackageName = settings.mediaResumePackage,
+                                notificationListenerComponent = listenerComponent
+                            )
                             snackbarHostState.showSnackbar("システム診断を更新しました")
                         }
                     },
                     onGrantExemptions = {
                         scope.launch {
-                            val notes = app.rootController.grantSystemExemptions(app.packageName)
+                            val notes = app.rootController.grantSystemExemptions(
+                                packageName = app.packageName,
+                                mediaPackageName = settings.mediaResumePackage,
+                                notificationListenerComponent = listenerComponent
+                            )
                             app.store.appendLog("INFO", "最適化除外適用: ${notes.joinToString(", ")}")
-                            diagnostics = app.rootController.checkDiagnostics(app.packageName)
+                            diagnostics = app.rootController.checkDiagnostics(
+                                packageName = app.packageName,
+                                mediaPackageName = settings.mediaResumePackage,
+                                notificationListenerComponent = listenerComponent
+                            )
                             snackbarHostState.showSnackbar(notes.joinToString(" / "))
                         }
                     },
