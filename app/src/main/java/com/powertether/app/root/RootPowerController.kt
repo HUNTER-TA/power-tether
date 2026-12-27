@@ -7,7 +7,9 @@ data class DiagnosticStatus(
     val rootAvailable: Boolean,
     val deviceModel: String,
     val bootMode: String,
-    val dozeWhitelisted: Boolean
+    val dozeWhitelisted: Boolean,
+    val notificationListenerEnabled: Boolean = false,
+    val mediaAppDozeWhitelisted: Boolean = false
 )
 
 class RootPowerController(
@@ -163,7 +165,11 @@ class RootPowerController(
         return notes
     }
 
-    suspend fun grantSystemExemptions(packageName: String): List<String> {
+    suspend fun grantSystemExemptions(
+        packageName: String,
+        mediaPackageName: String = AppSettings.DEFAULT_MEDIA_PACKAGE,
+        notificationListenerComponent: String? = null
+    ): List<String> {
         val notes = mutableListOf<String>()
         runAndRecord("dumpsys deviceidle whitelist +$packageName", "Dozeホワイトリスト登録", notes)
         runAndRecord(
@@ -176,27 +182,72 @@ class RootPowerController(
             "バックグラウンド実行許可",
             notes
         )
+        if (!notificationListenerComponent.isNullOrBlank()) {
+            runAndRecord(
+                "cmd notification allow_listener $notificationListenerComponent",
+                "メディア監視リスナー許可",
+                notes
+            )
+        }
+        val cleanMediaPkg = mediaPackageName.trim()
+        if (cleanMediaPkg.isNotEmpty() && cleanMediaPkg != packageName) {
+            runAndRecord(
+                "dumpsys deviceidle whitelist +$cleanMediaPkg",
+                "音楽アプリDoze除外 ($cleanMediaPkg)",
+                notes
+            )
+            runAndRecord(
+                "appops set $cleanMediaPkg RUN_ANY_IN_BACKGROUND allow",
+                "音楽アプリBG実行許可",
+                notes
+            )
+        }
         return notes
     }
 
-    suspend fun checkDiagnostics(packageName: String): DiagnosticStatus {
+    suspend fun launchAppInBackgroundOrForeground(packageName: String): Boolean {
+        val cleanPkg = packageName.trim()
+        if (cleanPkg.isEmpty()) return false
+        val result = shell.exec(
+            "monkey -p $cleanPkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1"
+        )
+        return result.isSuccess
+    }
+
+    suspend fun checkDiagnostics(
+        packageName: String,
+        mediaPackageName: String = AppSettings.DEFAULT_MEDIA_PACKAGE,
+        notificationListenerComponent: String? = null
+    ): DiagnosticStatus {
         val rootOk = shell.isRootAvailable()
         if (!rootOk) {
             return DiagnosticStatus(
                 rootAvailable = false,
                 deviceModel = "不明 (Root未承認)",
                 bootMode = "不明",
-                dozeWhitelisted = false
+                dozeWhitelisted = false,
+                notificationListenerEnabled = false,
+                mediaAppDozeWhitelisted = false
             )
         }
         val model = shell.exec("getprop ro.product.model").stdout.ifBlank { "不明" }
         val bootMode = shell.exec("getprop ro.bootmode").stdout.ifBlank { "normal" }
         val whitelist = shell.exec("dumpsys deviceidle whitelist").stdout
+        val listeners = shell.exec("settings get secure enabled_notification_listeners").stdout
+        val listenerEnabled = if (notificationListenerComponent.isNullOrBlank()) {
+            false
+        } else {
+            listeners.contains(notificationListenerComponent) ||
+                listeners.contains(notificationListenerComponent.replace("$packageName/", "$packageName/."))
+        }
+        val cleanMediaPkg = mediaPackageName.trim()
         return DiagnosticStatus(
             rootAvailable = true,
             deviceModel = model,
             bootMode = bootMode,
-            dozeWhitelisted = whitelist.contains(packageName)
+            dozeWhitelisted = whitelist.contains(packageName),
+            notificationListenerEnabled = listenerEnabled,
+            mediaAppDozeWhitelisted = cleanMediaPkg.isNotEmpty() && whitelist.contains(cleanMediaPkg)
         )
     }
 

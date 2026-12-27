@@ -211,4 +211,57 @@ class RootPowerControllerTest {
         assertFalse(snapshot.lowPowerOn)
         assertEquals(999L, snapshot.capturedAtWallMs)
     }
+
+    @Test
+    fun `grantSystemExemptions also allows notification listener and media app exemptions`() = runTest {
+        val shell = FakeRootShell()
+        val controller = RootPowerController(shell)
+
+        controller.grantSystemExemptions(
+            packageName = "com.powertether.app",
+            mediaPackageName = "com.amazon.mp3",
+            notificationListenerComponent = "com.powertether.app/com.powertether.app.service.MediaMonitorListenerService"
+        )
+
+        assertEquals(
+            listOf(
+                "dumpsys deviceidle whitelist +com.powertether.app",
+                "appops set com.powertether.app SCHEDULE_EXACT_ALARM allow",
+                "appops set com.powertether.app RUN_ANY_IN_BACKGROUND allow",
+                "cmd notification allow_listener com.powertether.app/com.powertether.app.service.MediaMonitorListenerService",
+                "dumpsys deviceidle whitelist +com.amazon.mp3",
+                "appops set com.amazon.mp3 RUN_ANY_IN_BACKGROUND allow"
+            ),
+            shell.executedCommands
+        )
+    }
+
+    @Test
+    fun `checkDiagnostics reports listener and media app whitelist status`() = runTest {
+        val listener = "com.powertether.app/com.powertether.app.service.MediaMonitorListenerService"
+        val shell = FakeRootShell(
+            responses = mapOf(
+                "getprop ro.product.model" to ShellResult(0, "Pixel 7a", ""),
+                "getprop ro.bootmode" to ShellResult(0, "normal", ""),
+                "dumpsys deviceidle whitelist" to ShellResult(
+                    0,
+                    "user,com.powertether.app,10321\nuser,com.amazon.mp3,10323",
+                    ""
+                ),
+                "settings get secure enabled_notification_listeners" to ShellResult(0, listener, "")
+            )
+        )
+        val controller = RootPowerController(shell)
+
+        val status = controller.checkDiagnostics(
+            packageName = "com.powertether.app",
+            mediaPackageName = "com.amazon.mp3",
+            notificationListenerComponent = listener
+        )
+
+        assertTrue(status.rootAvailable)
+        assertTrue(status.dozeWhitelisted)
+        assertTrue(status.notificationListenerEnabled)
+        assertTrue(status.mediaAppDozeWhitelisted)
+    }
 }

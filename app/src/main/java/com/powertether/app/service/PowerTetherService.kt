@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.UiModeManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -19,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.powertether.app.PowerTetherApp
 import com.powertether.app.R
 import com.powertether.app.data.DeviceProtectedStore
+import com.powertether.app.domain.MediaResumeTrigger
 import com.powertether.app.domain.PowerEffect
 import com.powertether.app.domain.PowerEvent
 import com.powertether.app.domain.PowerPhase
@@ -28,6 +30,7 @@ import com.powertether.app.root.RootPowerController
 import com.powertether.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -46,11 +49,35 @@ class PowerTetherService : Service() {
     private lateinit var store: DeviceProtectedStore
     private lateinit var rootController: RootPowerController
     private lateinit var alarmScheduler: AlarmScheduler
+    private lateinit var mediaResumeController: MediaAutoResumeController
     private lateinit var notificationManager: NotificationManager
     private lateinit var powerManager: PowerManager
 
     private var initialized = false
     private var currentState: PowerState = PowerState()
+    private var mediaResumeJob: Job? = null
+
+    private val systemEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                UiModeManager.ACTION_ENTER_CAR_MODE -> {
+                    scheduleMediaResumeIfEligible(
+                        reason = "Android Auto接続検知",
+                        isCarModeEvent = true
+                    )
+                }
+
+                Intent.ACTION_USER_UNLOCKED -> {
+                    if (currentState.battery.isCharging) {
+                        scheduleMediaResumeIfEligible(
+                            reason = "ロック解除後起動",
+                            isCarModeEvent = mediaResumeController.isCarModeActive()
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     private val powerBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -77,6 +104,7 @@ class PowerTetherService : Service() {
         store = app.store
         rootController = app.rootController
         alarmScheduler = AlarmScheduler(this)
+        mediaResumeController = MediaAutoResumeController(this, store, rootController)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
@@ -94,6 +122,17 @@ class PowerTetherService : Service() {
             powerBroadcastReceiver,
             filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        val systemFilter = IntentFilter().apply {
+            addAction(UiModeManager.ACTION_ENTER_CAR_MODE)
+            addAction(Intent.ACTION_USER_UNLOCKED)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            systemEventReceiver,
+            systemFilter,
+            ContextCompat.RECEIVER_EXPORTED
         )
     }
 
@@ -119,6 +158,30 @@ class PowerTetherService : Service() {
                 } else {
                     val battery = BatteryInfoParser.readCurrent(this)
                     dispatchEvent(PowerEvent.BatteryUpdated(battery, nowElapsed, nowWall))
+                }
+            }
+
+            ACTION_BOOT_COMPLETED -> {
+                val battery = BatteryInfoParser.readCurrent(this)
+                if (!initialized) {
+                    initialized = true
+                    val hasSnapshot = store.loadDeviceSnapshot() != null
+                    dispatchEvent(
+                        PowerEvent.ServiceStarted(
+                            battery = battery,
+                            hadPersistedSnapshot = hasSnapshot,
+                            nowElapsedMs = nowElapsed,
+                            nowWallMs = nowWall
+                        )
+                    )
+                } else {
+                    dispatchEvent(PowerEvent.BatteryUpdated(battery, nowElapsed, nowWall))
+                }
+                if (battery.isCharging) {
+                    scheduleMediaResumeIfEligible(
+                        reason = "端末起動完了",
+                        isCarModeEvent = mediaResumeController.isCarModeActive()
+                    )
                 }
             }
 
@@ -152,13 +215,19 @@ class PowerTetherService : Service() {
             ACTION_TEST_EXIT_SUPER_SAVER -> {
                 runManualSuperSaverTest(enter = false)
             }
+
+            ACTION_TEST_MEDIA_RESUME -> {
+                runManualMediaResumeTest()
+            }
         }
 
         return START_STICKY
     }
 
     override fun onDestroy() {
+        mediaResumeJob?.cancel()
         runCatching { unregisterReceiver(powerBroadcastReceiver) }
+        runCatching { unregisterReceiver(systemEventReceiver) }
         alarmScheduler.cancel()
         PowerRuntimeBus.setServiceRunning(false)
         scope.cancel()
@@ -195,6 +264,8 @@ class PowerTetherService : Service() {
                 }
 
                 is PowerEffect.EnterSuperSaver -> {
+                    mediaResumeJob?.cancel()
+                    mediaResumeController.captureActiveMediaSnapshot(settings)
                     val snapshot = rootController.captureDeviceSnapshot(System.currentTimeMillis())
                     store.saveDeviceSnapshot(snapshot)
                     val notes = rootController.enterSuperSaver(settings)
@@ -210,9 +281,17 @@ class PowerTetherService : Service() {
                     )
                     store.clearDeviceSnapshot()
                     store.appendLog("INFO", "通常状態へ復元: ${notes.joinToString(", ")}")
+                    if (effect.wakeScreen) {
+                        scheduleMediaResumeIfEligible(
+                            reason = "超省電力から給電復帰",
+                            isCarModeEvent = mediaResumeController.isCarModeActive()
+                        )
+                    }
                 }
 
                 is PowerEffect.ExecuteShutdown -> {
+                    mediaResumeJob?.cancel()
+                    mediaResumeController.captureActiveMediaSnapshot(settings)
                     val snapshot = store.loadDeviceSnapshot()
                     store.appendLog("WARN", "シャットダウン開始 (${effect.reason})")
                     val notes = rootController.executeShutdown(settings, snapshot)
@@ -252,12 +331,45 @@ class PowerTetherService : Service() {
         }
     }
 
-    private suspend inline fun withPartialWakeLock(tag: String, block: suspend () -> Unit) {
+    private fun scheduleMediaResumeIfEligible(reason: String, isCarModeEvent: Boolean) {
+        val settings = store.getSettings()
+        if (!settings.enableAutoMediaResume) return
+        if (settings.mediaResumeTrigger == MediaResumeTrigger.ANDROID_AUTO_ONLY && !isCarModeEvent) {
+            return
+        }
+        mediaResumeJob?.cancel()
+        mediaResumeJob = scope.launch {
+            withPartialWakeLock("PowerTether:MediaResume", MEDIA_RESUME_WAKE_LOCK_TIMEOUT_MS) {
+                mediaResumeController.attemptAutoResume(
+                    reason = reason,
+                    ignoreInitialDelay = false
+                )
+            }
+        }
+    }
+
+    private fun runManualMediaResumeTest() {
+        mediaResumeJob?.cancel()
+        mediaResumeJob = scope.launch {
+            withPartialWakeLock("PowerTether:MediaResumeTest", MEDIA_RESUME_WAKE_LOCK_TIMEOUT_MS) {
+                mediaResumeController.attemptAutoResume(
+                    reason = "手動テスト",
+                    ignoreInitialDelay = true
+                )
+            }
+        }
+    }
+
+    private suspend inline fun withPartialWakeLock(
+        tag: String,
+        timeoutMs: Long = WAKE_LOCK_TIMEOUT_MS,
+        block: suspend () -> Unit
+    ) {
         val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
             setReferenceCounted(false)
         }
         try {
-            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            wakeLock.acquire(timeoutMs)
             block()
         } finally {
             if (wakeLock.isHeld) {
@@ -368,18 +480,25 @@ class PowerTetherService : Service() {
         private const val CHANNEL_ID = "powertether_monitor"
         private const val NOTIFICATION_ID = 7001
         private const val WAKE_LOCK_TIMEOUT_MS = 20_000L
+        private const val MEDIA_RESUME_WAKE_LOCK_TIMEOUT_MS = 90_000L
 
         const val ACTION_START = "com.powertether.app.action.START"
+        const val ACTION_BOOT_COMPLETED = "com.powertether.app.action.BOOT_COMPLETED"
         const val ACTION_TIMER_EXPIRED = "com.powertether.app.action.TIMER_EXPIRED"
         const val ACTION_PAUSE = "com.powertether.app.action.PAUSE"
         const val ACTION_RESUME = "com.powertether.app.action.RESUME"
         const val ACTION_SETTINGS_CHANGED = "com.powertether.app.action.SETTINGS_CHANGED"
         const val ACTION_TEST_ENTER_SUPER_SAVER = "com.powertether.app.action.TEST_ENTER_SUPER_SAVER"
         const val ACTION_TEST_EXIT_SUPER_SAVER = "com.powertether.app.action.TEST_EXIT_SUPER_SAVER"
+        const val ACTION_TEST_MEDIA_RESUME = "com.powertether.app.action.TEST_MEDIA_RESUME"
         const val EXTRA_EXPECTED_PHASE = "expected_phase"
 
         fun start(context: Context) {
             sendAction(context, ACTION_START)
+        }
+
+        fun notifyBootCompleted(context: Context) {
+            sendAction(context, ACTION_BOOT_COMPLETED)
         }
 
         fun sendAction(context: Context, action: String) {

@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.powertether.app.domain.AppSettings
 import com.powertether.app.domain.DeviceStateSnapshot
 import com.powertether.app.domain.EventLogEntry
+import com.powertether.app.domain.MediaResumeSnapshot
+import com.powertether.app.domain.MediaResumeTrigger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +24,9 @@ class DeviceProtectedStore(context: Context) {
 
     private val _logsFlow = MutableStateFlow(loadLogs())
     val logsFlow: StateFlow<List<EventLogEntry>> = _logsFlow.asStateFlow()
+
+    private val _mediaSnapshotFlow = MutableStateFlow(loadMediaResumeSnapshot())
+    val mediaSnapshotFlow: StateFlow<MediaResumeSnapshot?> = _mediaSnapshotFlow.asStateFlow()
 
     fun getSettings(): AppSettings = _settingsFlow.value
 
@@ -46,6 +51,11 @@ class DeviceProtectedStore(context: Context) {
             .putBoolean(KEY_ENABLE_FLIPENDO, settings.enableFlipendoExtremeSaver)
             .putBoolean(KEY_WAKE_ON_CHARGE, settings.wakeScreenOnCharge)
             .putBoolean(KEY_DISMISS_KEYGUARD, settings.dismissKeyguardOnCharge)
+            .putBoolean(KEY_AUTO_MEDIA_RESUME, settings.enableAutoMediaResume)
+            .putString(KEY_MEDIA_RESUME_PACKAGE, settings.mediaResumePackage)
+            .putString(KEY_MEDIA_RESUME_TRIGGER, settings.mediaResumeTrigger.name)
+            .putInt(KEY_MEDIA_RESUME_DELAY_SEC, settings.mediaResumeDelaySeconds)
+            .putString(KEY_MEDIA_RESUME_FALLBACK, settings.mediaResumeFallbackQuery)
             .apply()
         _settingsFlow.value = settings
     }
@@ -81,6 +91,62 @@ class DeviceProtectedStore(context: Context) {
 
     fun clearDeviceSnapshot() {
         prefs.edit().remove(KEY_DEVICE_SNAPSHOT).commit()
+    }
+
+    @Synchronized
+    fun saveMediaResumeSnapshot(rawSnapshot: MediaResumeSnapshot) {
+        val cleaned = rawSnapshot.copy(queueTitle = rawSnapshot.effectiveQueueTitle())
+        if (!cleaned.hasMeaningfulContent()) return
+        val existing = _mediaSnapshotFlow.value
+        val snapshot = if (existing != null &&
+            existing.packageName == cleaned.packageName &&
+            cleaned.title.isBlank() &&
+            existing.title.isNotBlank()
+        ) {
+            existing.copy(
+                queueTitle = cleaned.queueTitle.ifBlank { existing.queueTitle },
+                mediaUri = cleaned.mediaUri.ifBlank { existing.mediaUri },
+                savedAtWallMs = cleaned.savedAtWallMs
+            )
+        } else {
+            cleaned
+        }
+        if (snapshot.sameContentAs(existing)) return
+        val json = JSONObject().apply {
+            put("packageName", snapshot.packageName)
+            put("title", snapshot.title)
+            put("artist", snapshot.artist)
+            put("album", snapshot.album)
+            put("queueTitle", snapshot.queueTitle)
+            put("mediaId", snapshot.mediaId)
+            put("mediaUri", snapshot.mediaUri)
+            put("savedAtWallMs", snapshot.savedAtWallMs)
+        }
+        prefs.edit().putString(KEY_MEDIA_RESUME_SNAPSHOT, json.toString()).apply()
+        _mediaSnapshotFlow.value = snapshot
+    }
+
+    fun loadMediaResumeSnapshot(): MediaResumeSnapshot? {
+        val raw = prefs.getString(KEY_MEDIA_RESUME_SNAPSHOT, null) ?: return null
+        return runCatching {
+            val json = JSONObject(raw)
+            MediaResumeSnapshot(
+                packageName = json.optString("packageName", AppSettings.DEFAULT_MEDIA_PACKAGE),
+                title = json.optString("title", ""),
+                artist = json.optString("artist", ""),
+                album = json.optString("album", ""),
+                queueTitle = json.optString("queueTitle", ""),
+                mediaId = json.optString("mediaId", ""),
+                mediaUri = json.optString("mediaUri", ""),
+                savedAtWallMs = json.optLong("savedAtWallMs", 0L)
+            ).takeIf { it.hasMeaningfulContent() }
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun clearMediaResumeSnapshot() {
+        prefs.edit().remove(KEY_MEDIA_RESUME_SNAPSHOT).apply()
+        _mediaSnapshotFlow.value = null
     }
 
     @Synchronized
@@ -144,7 +210,29 @@ class DeviceProtectedStore(context: Context) {
             dismissKeyguardOnCharge = prefs.getBoolean(
                 KEY_DISMISS_KEYGUARD,
                 defaults.dismissKeyguardOnCharge
-            )
+            ),
+            enableAutoMediaResume = prefs.getBoolean(
+                KEY_AUTO_MEDIA_RESUME,
+                defaults.enableAutoMediaResume
+            ),
+            mediaResumePackage = prefs.getString(
+                KEY_MEDIA_RESUME_PACKAGE,
+                defaults.mediaResumePackage
+            ) ?: defaults.mediaResumePackage,
+            mediaResumeTrigger = prefs.getString(
+                KEY_MEDIA_RESUME_TRIGGER,
+                defaults.mediaResumeTrigger.name
+            )?.let { name ->
+                runCatching { MediaResumeTrigger.valueOf(name) }.getOrNull()
+            } ?: defaults.mediaResumeTrigger,
+            mediaResumeDelaySeconds = prefs.getInt(
+                KEY_MEDIA_RESUME_DELAY_SEC,
+                defaults.mediaResumeDelaySeconds
+            ),
+            mediaResumeFallbackQuery = prefs.getString(
+                KEY_MEDIA_RESUME_FALLBACK,
+                defaults.mediaResumeFallbackQuery
+            ) ?: defaults.mediaResumeFallbackQuery
         ).sanitized()
     }
 
@@ -203,7 +291,13 @@ class DeviceProtectedStore(context: Context) {
         private const val KEY_ENABLE_FLIPENDO = "enable_flipendo"
         private const val KEY_WAKE_ON_CHARGE = "wake_screen_on_charge"
         private const val KEY_DISMISS_KEYGUARD = "dismiss_keyguard_on_charge"
+        private const val KEY_AUTO_MEDIA_RESUME = "enable_auto_media_resume"
+        private const val KEY_MEDIA_RESUME_PACKAGE = "media_resume_package"
+        private const val KEY_MEDIA_RESUME_TRIGGER = "media_resume_trigger"
+        private const val KEY_MEDIA_RESUME_DELAY_SEC = "media_resume_delay_seconds"
+        private const val KEY_MEDIA_RESUME_FALLBACK = "media_resume_fallback_query"
         private const val KEY_DEVICE_SNAPSHOT = "device_state_snapshot"
+        private const val KEY_MEDIA_RESUME_SNAPSHOT = "media_resume_snapshot"
         private const val KEY_EVENT_LOGS = "event_logs"
     }
 }

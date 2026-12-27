@@ -3,4 +3,5 @@
     <string name="app_name">PowerTether</string>
     <string name="notification_channel_name">電源監視サービス</string>
     <string name="notification_channel_desc">USB給電状態の監視と超省電力・シャットダウン制御のステータスを表示します</string>
+    <string name="media_monitor_service_label">PowerTether メディア監視</string>
 </resources>
