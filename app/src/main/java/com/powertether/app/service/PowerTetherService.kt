@@ -11,8 +11,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
@@ -50,28 +54,88 @@ class PowerTetherService : Service() {
     private lateinit var rootController: RootPowerController
     private lateinit var alarmScheduler: AlarmScheduler
     private lateinit var mediaResumeController: MediaAutoResumeController
+    private lateinit var displayManager: DisplayManager
     private lateinit var notificationManager: NotificationManager
     private lateinit var powerManager: PowerManager
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var initialized = false
     private var currentState: PowerState = PowerState()
     private var mediaResumeJob: Job? = null
+    private var resumedForCurrentAndroidAutoSession = false
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            handleAndroidAutoConnectionState(
+                connected = mediaResumeController.isAndroidAutoConnected(),
+                reason = "Android Auto接続検知 (仮想ディスプレイ)"
+            )
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            if (!mediaResumeController.isAndroidAutoConnected()) {
+                handleAndroidAutoConnectionState(
+                    connected = false,
+                    reason = "Android Auto切断 (仮想ディスプレイ終了)"
+                )
+            }
+        }
+
+        override fun onDisplayChanged(displayId: Int) {
+            // No-op
+        }
+    }
 
     private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                UiModeManager.ACTION_ENTER_CAR_MODE -> {
-                    scheduleMediaResumeIfEligible(
-                        reason = "Android Auto接続検知",
-                        isCarModeEvent = true
+                MediaAutoResumeController.ACTION_CAR_CONNECTION_UPDATED -> {
+                    val connected = mediaResumeController.isAndroidAutoConnected()
+                    handleAndroidAutoConnectionState(
+                        connected = connected,
+                        reason = "Android Auto接続検知 (CarConnection)"
                     )
+                }
+
+                UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                    if (mediaResumeController.isAndroidAutoConnected()) {
+                        handleAndroidAutoConnectionState(
+                            connected = true,
+                            reason = "Android Auto接続検知 (USB)"
+                        )
+                    }
+                }
+
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
+                    if (!mediaResumeController.isAndroidAutoConnected()) {
+                        handleAndroidAutoConnectionState(
+                            connected = false,
+                            reason = "USBアクセサリ切断"
+                        )
+                    }
+                }
+
+                UiModeManager.ACTION_ENTER_CAR_MODE -> {
+                    handleAndroidAutoConnectionState(
+                        connected = true,
+                        reason = "Android Auto接続検知 (CarMode)"
+                    )
+                }
+
+                UiModeManager.ACTION_EXIT_CAR_MODE -> {
+                    if (!mediaResumeController.isAndroidAutoConnected()) {
+                        handleAndroidAutoConnectionState(
+                            connected = false,
+                            reason = "CarMode終了"
+                        )
+                    }
                 }
 
                 Intent.ACTION_USER_UNLOCKED -> {
                     if (currentState.battery.isCharging) {
                         scheduleMediaResumeIfEligible(
                             reason = "ロック解除後起動",
-                            isCarModeEvent = mediaResumeController.isCarModeActive()
+                            isCarModeEvent = mediaResumeController.isAndroidAutoConnected()
                         )
                     }
                 }
@@ -105,12 +169,15 @@ class PowerTetherService : Service() {
         rootController = app.rootController
         alarmScheduler = AlarmScheduler(this)
         mediaResumeController = MediaAutoResumeController(this, store, rootController)
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
         ensureNotificationChannel()
         startForegroundCompat(buildNotification(currentState))
         PowerRuntimeBus.setServiceRunning(true)
+
+        displayManager.registerDisplayListener(displayListener, mainHandler)
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_BATTERY_CHANGED)
@@ -125,7 +192,11 @@ class PowerTetherService : Service() {
         )
 
         val systemFilter = IntentFilter().apply {
+            addAction(MediaAutoResumeController.ACTION_CAR_CONNECTION_UPDATED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
             addAction(UiModeManager.ACTION_ENTER_CAR_MODE)
+            addAction(UiModeManager.ACTION_EXIT_CAR_MODE)
             addAction(Intent.ACTION_USER_UNLOCKED)
         }
         ContextCompat.registerReceiver(
@@ -180,9 +251,17 @@ class PowerTetherService : Service() {
                 if (battery.isCharging) {
                     scheduleMediaResumeIfEligible(
                         reason = "端末起動完了",
-                        isCarModeEvent = mediaResumeController.isCarModeActive()
+                        isCarModeEvent = mediaResumeController.isAndroidAutoConnected()
                     )
                 }
+            }
+
+            ACTION_ANDROID_AUTO_CHECK -> {
+                val triggerSource = intent?.getStringExtra(EXTRA_TRIGGER_SOURCE) ?: "状態変化"
+                handleAndroidAutoConnectionState(
+                    connected = mediaResumeController.isAndroidAutoConnected(),
+                    reason = "Android Auto接続検知 ($triggerSource)"
+                )
             }
 
             ACTION_TIMER_EXPIRED -> {
@@ -226,6 +305,7 @@ class PowerTetherService : Service() {
 
     override fun onDestroy() {
         mediaResumeJob?.cancel()
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
         runCatching { unregisterReceiver(powerBroadcastReceiver) }
         runCatching { unregisterReceiver(systemEventReceiver) }
         alarmScheduler.cancel()
@@ -265,6 +345,7 @@ class PowerTetherService : Service() {
 
                 is PowerEffect.EnterSuperSaver -> {
                     mediaResumeJob?.cancel()
+                    resumedForCurrentAndroidAutoSession = false
                     mediaResumeController.captureActiveMediaSnapshot(settings)
                     val snapshot = rootController.captureDeviceSnapshot(System.currentTimeMillis())
                     store.saveDeviceSnapshot(snapshot)
@@ -284,13 +365,14 @@ class PowerTetherService : Service() {
                     if (effect.wakeScreen) {
                         scheduleMediaResumeIfEligible(
                             reason = "超省電力から給電復帰",
-                            isCarModeEvent = mediaResumeController.isCarModeActive()
+                            isCarModeEvent = mediaResumeController.isAndroidAutoConnected()
                         )
                     }
                 }
 
                 is PowerEffect.ExecuteShutdown -> {
                     mediaResumeJob?.cancel()
+                    resumedForCurrentAndroidAutoSession = false
                     mediaResumeController.captureActiveMediaSnapshot(settings)
                     val snapshot = store.loadDeviceSnapshot()
                     store.appendLog("WARN", "シャットダウン開始 (${effect.reason})")
@@ -331,11 +413,23 @@ class PowerTetherService : Service() {
         }
     }
 
+    private fun handleAndroidAutoConnectionState(connected: Boolean, reason: String) {
+        if (!connected) {
+            resumedForCurrentAndroidAutoSession = false
+            return
+        }
+        if (resumedForCurrentAndroidAutoSession) return
+        scheduleMediaResumeIfEligible(reason = reason, isCarModeEvent = true)
+    }
+
     private fun scheduleMediaResumeIfEligible(reason: String, isCarModeEvent: Boolean) {
         val settings = store.getSettings()
         if (!settings.enableAutoMediaResume) return
         if (settings.mediaResumeTrigger == MediaResumeTrigger.ANDROID_AUTO_ONLY && !isCarModeEvent) {
             return
+        }
+        if (isCarModeEvent) {
+            resumedForCurrentAndroidAutoSession = true
         }
         mediaResumeJob?.cancel()
         mediaResumeJob = scope.launch {
@@ -484,6 +578,7 @@ class PowerTetherService : Service() {
 
         const val ACTION_START = "com.powertether.app.action.START"
         const val ACTION_BOOT_COMPLETED = "com.powertether.app.action.BOOT_COMPLETED"
+        const val ACTION_ANDROID_AUTO_CHECK = "com.powertether.app.action.ANDROID_AUTO_CHECK"
         const val ACTION_TIMER_EXPIRED = "com.powertether.app.action.TIMER_EXPIRED"
         const val ACTION_PAUSE = "com.powertether.app.action.PAUSE"
         const val ACTION_RESUME = "com.powertether.app.action.RESUME"
@@ -492,6 +587,7 @@ class PowerTetherService : Service() {
         const val ACTION_TEST_EXIT_SUPER_SAVER = "com.powertether.app.action.TEST_EXIT_SUPER_SAVER"
         const val ACTION_TEST_MEDIA_RESUME = "com.powertether.app.action.TEST_MEDIA_RESUME"
         const val EXTRA_EXPECTED_PHASE = "expected_phase"
+        const val EXTRA_TRIGGER_SOURCE = "trigger_source"
 
         fun start(context: Context) {
             sendAction(context, ACTION_START)
@@ -499,6 +595,14 @@ class PowerTetherService : Service() {
 
         fun notifyBootCompleted(context: Context) {
             sendAction(context, ACTION_BOOT_COMPLETED)
+        }
+
+        fun notifyAndroidAutoCheckRequested(context: Context, source: String) {
+            val intent = Intent(context, PowerTetherService::class.java).apply {
+                action = ACTION_ANDROID_AUTO_CHECK
+                putExtra(EXTRA_TRIGGER_SOURCE, source)
+            }
+            runCatching { ContextCompat.startForegroundService(context, intent) }
         }
 
         fun sendAction(context: Context, action: String) {

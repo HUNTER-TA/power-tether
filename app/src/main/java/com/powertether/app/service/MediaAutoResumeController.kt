@@ -1,16 +1,19 @@
 package com.powertether.app.service
 
 import android.app.SearchManager
+import android.app.UiModeManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.app.UiModeManager
+import android.hardware.usb.UsbManager
 import android.media.AudioManager
 import android.media.browse.MediaBrowser
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.UserManager
@@ -45,11 +48,45 @@ class MediaAutoResumeController(
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val uiModeManager =
         context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+    private val usbManager =
+        context.getSystemService(Context.USB_SERVICE) as? UsbManager
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val userManager =
         context.getSystemService(Context.USER_SERVICE) as? UserManager
 
-    fun isCarModeActive(): Boolean {
+    fun isAndroidAutoConnected(): Boolean {
+        val providerState = queryCarConnectionState()
+        if (providerState == CAR_CONNECTION_PROJECTION || providerState == CAR_CONNECTION_NATIVE) {
+            return true
+        }
+        if (hasAndroidAutoUsbAccessory()) {
+            return true
+        }
         return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+    }
+
+    fun queryCarConnectionState(): Int {
+        return runCatching {
+            context.contentResolver.query(
+                CAR_CONNECTION_URI,
+                arrayOf(CAR_CONNECTION_STATE_COLUMN),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(CAR_CONNECTION_STATE_COLUMN)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getInt(idx) else CAR_CONNECTION_NOT_CONNECTED
+            } ?: CAR_CONNECTION_NOT_CONNECTED
+        }.getOrDefault(CAR_CONNECTION_NOT_CONNECTED)
+    }
+
+    private fun hasAndroidAutoUsbAccessory(): Boolean {
+        val accessories = runCatching { usbManager?.accessoryList }.getOrNull().orEmpty()
+        return accessories.any { acc ->
+            acc.model?.contains("Android Auto", ignoreCase = true) == true ||
+                acc.description?.contains("Android Auto", ignoreCase = true) == true
+        }
     }
 
     fun isUserUnlocked(): Boolean {
@@ -93,6 +130,8 @@ class MediaAutoResumeController(
             )
             delay(settings.mediaResumeDelaySeconds * 1000L)
         }
+
+        waitForInternetIfNeeded(timeoutMs = NETWORK_WAIT_TIMEOUT_MS)
 
         val targetPkg = settings.mediaResumePackage
         val existingController = findActiveController(targetPkg)
@@ -331,11 +370,41 @@ class MediaAutoResumeController(
         return state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
     }
 
+    private suspend fun waitForInternetIfNeeded(timeoutMs: Long) {
+        if (hasInternetConnectivity()) return
+        Log.i(TAG, "Waiting up to ${timeoutMs}ms for internet connectivity before media resume")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(1_000L)
+            if (hasInternetConnectivity()) {
+                Log.i(TAG, "Internet connectivity established")
+                return
+            }
+        }
+        Log.w(TAG, "Internet connectivity still unavailable after ${timeoutMs}ms; proceeding anyway")
+    }
+
+    private fun hasInternetConnectivity(): Boolean {
+        val cm = connectivityManager ?: return true
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     companion object {
         private const val TAG = "PowerTetherMedia"
         private const val BROWSER_CONNECT_TIMEOUT_MS = 5_000L
         private const val ACTION_VERIFY_TIMEOUT_MS = 7_000L
+        private const val NETWORK_WAIT_TIMEOUT_MS = 15_000L
         private const val EXTRA_MEDIA_PLAYLIST_KEY = "android.intent.extra.playlist"
         private const val PLAYLIST_ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/playlist"
+
+        const val ACTION_CAR_CONNECTION_UPDATED =
+            "androidx.car.app.connection.action.CAR_CONNECTION_UPDATED"
+        private val CAR_CONNECTION_URI: Uri = Uri.parse("content://androidx.car.app.connection")
+        private const val CAR_CONNECTION_STATE_COLUMN = "CarConnectionState"
+        private const val CAR_CONNECTION_NOT_CONNECTED = 0
+        private const val CAR_CONNECTION_NATIVE = 1
+        private const val CAR_CONNECTION_PROJECTION = 2
     }
 }

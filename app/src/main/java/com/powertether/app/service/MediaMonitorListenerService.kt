@@ -9,6 +9,8 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
 import com.powertether.app.PowerTetherApp
 import com.powertether.app.data.DeviceProtectedStore
 import com.powertether.app.domain.MediaResumeSnapshot
@@ -37,6 +39,9 @@ class MediaMonitorListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         attachSessionObserver()
+        if (hasAndroidAutoNotification()) {
+            PowerTetherService.notifyAndroidAutoCheckRequested(this, "通知リスナー接続")
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -44,9 +49,35 @@ class MediaMonitorListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn != null && isAndroidAutoProjectionNotification(sbn)) {
+            Log.i(TAG, "Android Auto notification posted; prompting connection state check")
+            PowerTetherService.notifyAndroidAutoCheckRequested(this, "Android Auto通知")
+        }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn != null && isAndroidAutoProjectionNotification(sbn)) {
+            Log.i(TAG, "Android Auto notification removed; prompting connection state check")
+            PowerTetherService.notifyAndroidAutoCheckRequested(this, "Android Auto通知終了")
+        }
+    }
+
     override fun onDestroy() {
         detachSessionObserver()
         super.onDestroy()
+    }
+
+    private fun hasAndroidAutoNotification(): Boolean {
+        return runCatching {
+            activeNotifications?.any { isAndroidAutoProjectionNotification(it) } == true
+        }.getOrDefault(false)
+    }
+
+    private fun isAndroidAutoProjectionNotification(sbn: StatusBarNotification): Boolean {
+        if (sbn.packageName != GEARHEAD_PACKAGE) return false
+        val channelId = sbn.notification?.channelId.orEmpty()
+        return channelId == GEARHEAD_CAR_CHANNEL || sbn.isOngoing
     }
 
     private fun attachSessionObserver() {
@@ -142,6 +173,10 @@ class MediaMonitorListenerService : NotificationListenerService() {
     }
 
     companion object {
+        private const val TAG = "PowerTetherMedia"
+        const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
+        const val GEARHEAD_CAR_CHANNEL = "car.default_notification_channel"
+
         fun componentName(context: Context): ComponentName {
             return ComponentName(context, MediaMonitorListenerService::class.java)
         }
